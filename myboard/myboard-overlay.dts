@@ -1,0 +1,25 @@
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/normal_led/red";
+		__overlay__ { status = "disabled"; };
+	};
+	fragment@1 {
+		target-path = "/sgpio-keys";
+		__overlay__ { status = "disabled"; };
+	};
+	fragment@2 {
+		target-path = "/";
+		__overlay__ {
+			myboard {
+				compatible = "embedfire,myboard";
+				pinctrl-names = "default";
+				pinctrl-0 = <&pinctrl_red &pinctrl_gpio_keys>;
+				led-gpios = <&gpio1 4 1>;
+				key-gpios = <&gpio5 1 0>;
+				status = "okay";
+			};
+		};
+	};
+};

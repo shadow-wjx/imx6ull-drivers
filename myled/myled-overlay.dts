@@ -1,0 +1,24 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    fragment@0 {
+        target-path = "/normal_led/red";
+        __overlay__ {
+            status = "disabled";
+        };
+    };
+
+    fragment@1 {
+        target-path = "/";
+        __overlay__ {
+            myled {
+                compatible = "embedfire,myled";
+                pinctrl-names = "default";
+                pinctrl-0 = <&pinctrl_red>;
+                led-gpios = <&gpio1 4 1>;
+                status = "okay";
+            };
+        };
+    };
+};
