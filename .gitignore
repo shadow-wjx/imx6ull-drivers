@@ -9,3 +9,6 @@
 .tmp_versions/
 Module.symvers
 modules.order
+*.bak*
+*.before_*
+*~
