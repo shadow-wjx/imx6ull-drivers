@@ -1,5 +1,6 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/ioctl.h>
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
@@ -19,6 +20,19 @@
 
 #define DEV_NAME    "myboard"
 #define DEBOUNCE_MS 20
+
+#define MYBOARD_MAGIC 'k'
+
+struct myboard_status {
+	int led;
+	int pressed;
+	unsigned int count;
+};
+
+#define MYBOARD_GET_STATUS _IOR(MYBOARD_MAGIC, 0, struct myboard_status)
+#define MYBOARD_SET_LED    _IOW(MYBOARD_MAGIC, 1, int)
+#define MYBOARD_RESET      _IO(MYBOARD_MAGIC, 2)
+
 
 struct myboard_dev {
 	dev_t devid;
@@ -127,13 +141,52 @@ static unsigned int myboard_poll(struct file *filp, poll_table *wait)
 	return mask;
 }
 
+static long myboard_ioctl(struct file *filp, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct myboard_dev *d = filp->private_data;
+	struct myboard_status st;
+	unsigned long flags;
+	int val;
+
+	switch (cmd) {
+	case MYBOARD_GET_STATUS:
+		spin_lock_irqsave(&d->lock, flags);
+		st.pressed = d->pressed;
+		st.count   = d->count;
+		spin_unlock_irqrestore(&d->lock, flags);
+		st.led = gpiod_get_value(d->led);
+		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+
+	case MYBOARD_SET_LED:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		gpiod_set_value(d->led, !!val);
+		return 0;
+
+	case MYBOARD_RESET:
+		spin_lock_irqsave(&d->lock, flags);
+		d->count = 0;
+		spin_unlock_irqrestore(&d->lock, flags);
+		return 0;
+
+	default:
+		return -ENOTTY;
+	}
+}
+
+
 static const struct file_operations myboard_fops = {
-	.owner = THIS_MODULE,
-	.open  = myboard_open,
-	.read  = myboard_read,
-	.write = myboard_write,
-	.poll  = myboard_poll,
+	.owner          = THIS_MODULE,
+	.open           = myboard_open,
+	.read           = myboard_read,
+	.write          = myboard_write,
+	.poll           = myboard_poll,
+	.unlocked_ioctl = myboard_ioctl,
 };
+
 
 static void myboard_work_handler(struct work_struct *work)
 {
