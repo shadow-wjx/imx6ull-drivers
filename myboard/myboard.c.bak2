@@ -1,0 +1,357 @@
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/ktime.h>
+#include <linux/ioctl.h>
+#include <linux/module.h>
+#include <linux/fs.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/uaccess.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/wait.h>
+#include <linux/poll.h>
+#include <linux/sched.h>
+#include <linux/jiffies.h>
+#include <linux/slab.h>
+#include <linux/atomic.h>
+#include <linux/workqueue.h>
+
+#define DEV_NAME    "myboard"
+#define DEBOUNCE_MS 20
+
+#define MYBOARD_MAGIC 'k'
+
+struct myboard_status {
+	int led;
+	int pressed;
+	unsigned int count;
+};
+
+#define MYBOARD_GET_STATUS _IOR(MYBOARD_MAGIC, 0, struct myboard_status)
+#define MYBOARD_SET_LED    _IOW(MYBOARD_MAGIC, 1, int)
+#define MYBOARD_RESET      _IO(MYBOARD_MAGIC, 2)
+
+
+struct myboard_dev {
+	dev_t devid;
+	struct cdev cdev;
+	struct class *cls;
+	struct device *dev;
+
+	struct gpio_desc *led;
+	struct gpio_desc *key;
+
+	int irq;
+	struct work_struct work;
+	struct tasklet_struct tlet;   /* 新增 */
+	u64 irq_time;                 /* 新增：中断发生时刻，用于测延迟 */
+	spinlock_t lock;
+	int pressed;
+	unsigned int count;
+	unsigned long last_jiffies;
+	atomic_t event;
+	wait_queue_head_t wq;
+};
+
+static struct myboard_dev *board;
+
+static int myboard_open(struct inode *inode, struct file *filp)
+{
+	filp->private_data = board;
+	return 0;
+}
+
+static ssize_t myboard_read(struct file *filp, char __user *buf,
+			    size_t count, loff_t *ppos)
+{
+	struct myboard_dev *d = filp->private_data;
+	char kbuf[64];
+	int len, pressed, led;
+	unsigned int total;
+	unsigned long flags;
+
+	if (filp->f_flags & O_NONBLOCK) {
+		if (!atomic_read(&d->event))
+			return -EAGAIN;
+	} else {
+		if (wait_event_interruptible(d->wq, atomic_read(&d->event)))
+			return -ERESTARTSYS;
+	}
+	atomic_set(&d->event, 0);
+
+	spin_lock_irqsave(&d->lock, flags);
+	pressed = d->pressed;
+	total   = d->count;
+	spin_unlock_irqrestore(&d->lock, flags);
+
+	led = gpiod_get_value(d->led);
+
+	len = snprintf(kbuf, sizeof(kbuf), "key %s, total %u, led %s\n",
+		       pressed ? "pressed" : "released", total,
+		       led ? "on" : "off");
+	if (len > count)
+		len = count;
+	if (copy_to_user(buf, kbuf, len))
+		return -EFAULT;
+	return len;
+}
+
+static ssize_t myboard_write(struct file *filp, const char __user *buf,
+			     size_t count, loff_t *ppos)
+{
+	struct myboard_dev *d = filp->private_data;
+	char kbuf[32];
+	unsigned long flags;
+
+	if (count == 0)
+		return 0;
+	if (count > sizeof(kbuf) - 1)
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	if (kbuf[count - 1] == '\n')
+		kbuf[count - 1] = '\0';
+
+	if (!strcmp(kbuf, "on")) {
+		gpiod_set_value(d->led, 1);
+		pr_info("led on\n");
+	} else if (!strcmp(kbuf, "off")) {
+		gpiod_set_value(d->led, 0);
+		pr_info("led off\n");
+	} else if (!strcmp(kbuf, "reset")) {
+		spin_lock_irqsave(&d->lock, flags);
+		d->count = 0;
+		spin_unlock_irqrestore(&d->lock, flags);
+		pr_info("count reset\n");
+	} else {
+		return -EINVAL;
+	}
+	return count;
+}
+
+static unsigned int myboard_poll(struct file *filp, poll_table *wait)
+{
+	struct myboard_dev *d = filp->private_data;
+	unsigned int mask = 0;
+
+	poll_wait(filp, &d->wq, wait);
+	if (atomic_read(&d->event))
+		mask |= POLLIN | POLLRDNORM;
+	return mask;
+}
+
+static long myboard_ioctl(struct file *filp, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct myboard_dev *d = filp->private_data;
+	struct myboard_status st;
+	unsigned long flags;
+	int val;
+
+	switch (cmd) {
+	case MYBOARD_GET_STATUS:
+		spin_lock_irqsave(&d->lock, flags);
+		st.pressed = d->pressed;
+		st.count   = d->count;
+		spin_unlock_irqrestore(&d->lock, flags);
+		st.led = gpiod_get_value(d->led);
+		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+
+	case MYBOARD_SET_LED:
+		if (get_user(val, (int __user *)arg))
+			return -EFAULT;
+		gpiod_set_value(d->led, !!val);
+		return 0;
+
+	case MYBOARD_RESET:
+		spin_lock_irqsave(&d->lock, flags);
+		d->count = 0;
+		spin_unlock_irqrestore(&d->lock, flags);
+		return 0;
+
+	default:
+		return -ENOTTY;
+	}
+}
+
+
+static const struct file_operations myboard_fops = {
+	.owner          = THIS_MODULE,
+	.open           = myboard_open,
+	.read           = myboard_read,
+	.write          = myboard_write,
+	.poll           = myboard_poll,
+	.unlocked_ioctl = myboard_ioctl,
+};
+
+
+static void myboard_work_handler(struct work_struct *work)
+{
+	u64 delta = ktime_get_ns() - d->irq_time;
+	pr_info("work: %llu ns\n", delta);
+	struct myboard_dev *d = container_of(work, struct myboard_dev, work);
+	int pressed, led;
+	unsigned int total;
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	pressed = d->pressed;
+	total   = d->count;
+	spin_unlock_irqrestore(&d->lock, flags);
+
+	if (pressed) {
+		led = gpiod_get_value(d->led);
+		gpiod_set_value(d->led, !led);
+		pr_info("key pressed (total %u) -> led %s\n",
+			total, led ? "off" : "on");
+	} else {
+		pr_info("key released (total %u)\n", total);
+	}
+
+	atomic_set(&d->event, 1);
+	wake_up_interruptible(&d->wq);
+}
+static void myboard_tasklet(unsigned long data)
+{
+	struct myboard_dev *d = (struct myboard_dev *)data;
+	u64 delta = ktime_get_ns() - d->irq_time;
+
+	pr_info("tasklet: %llu ns, in_interrupt=%d, in_softirq=%d\n",
+		delta, in_interrupt(), in_softirq());
+}
+
+
+
+static irqreturn_t myboard_irq(int irq, void *dev_id)
+{
+	struct myboard_dev *d = dev_id;
+	unsigned long now = jiffies;
+
+	if (time_before(now, d->last_jiffies + msecs_to_jiffies(DEBOUNCE_MS)))
+		return IRQ_HANDLED;
+	d->last_jiffies = now;
+
+	spin_lock(&d->lock);
+	d->pressed = gpiod_get_value(d->key);
+	d->count++;
+	spin_unlock(&d->lock);
+	d->irq_time = ktime_get_ns();     /* 新增：记时刻 */
+	tasklet_schedule(&d->tlet);       /* 新增：软中断路径 */
+
+	schedule_work(&d->work);
+	return IRQ_HANDLED;
+}
+
+static int myboard_probe(struct platform_device *pdev)
+{
+	int ret;
+
+	board = devm_kzalloc(&pdev->dev, sizeof(*board), GFP_KERNEL);
+	if (!board)
+		return -ENOMEM;
+
+	board->led = devm_gpiod_get(&pdev->dev, "led", GPIOD_OUT_LOW);
+	if (IS_ERR(board->led)) {
+		dev_err(&pdev->dev, "get led gpio failed\n");
+		return PTR_ERR(board->led);
+	}
+
+	board->key = devm_gpiod_get(&pdev->dev, "key", GPIOD_IN);
+	if (IS_ERR(board->key)) {
+		dev_err(&pdev->dev, "get key gpio failed\n");
+		return PTR_ERR(board->key);
+	}
+
+	board->irq = gpiod_to_irq(board->key);
+	if (board->irq < 0) {
+		dev_err(&pdev->dev, "gpiod_to_irq failed: %d\n", board->irq);
+		return board->irq;
+	}
+
+	atomic_set(&board->event, 0);
+	init_waitqueue_head(&board->wq);
+	INIT_WORK(&board->work, myboard_work_handler);
+	tasklet_init(&board->tlet, myboard_tasklet, (unsigned long)board);   /* 新增 */
+	spin_lock_init(&board->lock);
+
+	ret = devm_request_irq(&pdev->dev, board->irq, myboard_irq,
+			       IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING,
+			       DEV_NAME, board);
+	if (ret) {
+		dev_err(&pdev->dev, "request_irq %d failed: %d\n",
+			board->irq, ret);
+		return ret;
+	}
+
+	ret = alloc_chrdev_region(&board->devid, 0, 1, DEV_NAME);
+	if (ret)
+		return ret;
+
+	cdev_init(&board->cdev, &myboard_fops);
+	board->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&board->cdev, board->devid, 1);
+	if (ret)
+		goto err_cdev;
+
+	board->cls = class_create(THIS_MODULE, DEV_NAME);
+	if (IS_ERR(board->cls)) {
+		ret = PTR_ERR(board->cls);
+		goto err_class;
+	}
+
+	board->dev = device_create(board->cls, &pdev->dev, board->devid,
+				   NULL, DEV_NAME);
+	if (IS_ERR(board->dev)) {
+		ret = PTR_ERR(board->dev);
+		goto err_device;
+	}
+
+	dev_info(&pdev->dev, "probe ok, irq=%d major=%d\n",
+		 board->irq, MAJOR(board->devid));
+	return 0;
+
+err_device:
+	class_destroy(board->cls);
+err_class:
+	cdev_del(&board->cdev);
+err_cdev:
+	unregister_chrdev_region(board->devid, 1);
+	return ret;
+}
+
+static int myboard_remove(struct platform_device *pdev)
+{
+	cancel_work_sync(&board->work);
+	tasklet_kill(&board->tlet);        /* 新增 */
+	device_destroy(board->cls, board->devid);
+	class_destroy(board->cls);
+	cdev_del(&board->cdev);
+	unregister_chrdev_region(board->devid, 1);
+	dev_info(&pdev->dev, "removed\n");
+	return 0;
+}
+
+static const struct of_device_id myboard_of_match[] = {
+	{ .compatible = "embedfire,myboard" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, myboard_of_match);
+
+static struct platform_driver myboard_driver = {
+	.probe  = myboard_probe,
+	.remove = myboard_remove,
+	.driver = {
+		.name = DEV_NAME,
+		.of_match_table = myboard_of_match,
+	},
+};
+module_platform_driver(myboard_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("board IO driver: led + key");

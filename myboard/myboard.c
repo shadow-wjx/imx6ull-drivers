@@ -1,5 +1,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/math64.h>
+
+#include <linux/ktime.h>
 #include <linux/ioctl.h>
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -33,7 +36,6 @@ struct myboard_status {
 #define MYBOARD_SET_LED    _IOW(MYBOARD_MAGIC, 1, int)
 #define MYBOARD_RESET      _IO(MYBOARD_MAGIC, 2)
 
-
 struct myboard_dev {
 	dev_t devid;
 	struct cdev cdev;
@@ -45,6 +47,12 @@ struct myboard_dev {
 
 	int irq;
 	struct work_struct work;
+	struct tasklet_struct tlet;	/* 新增 */
+	u64 irq_time;		/* 新增：中断发生时刻，用于测延迟 */
+	u64 tlet_sum;
+	u64 work_sum;
+	u32 tlet_cnt;
+	u32 work_cnt;
 	spinlock_t lock;
 	int pressed;
 	unsigned int count;
@@ -81,7 +89,7 @@ static ssize_t myboard_read(struct file *filp, char __user *buf,
 
 	spin_lock_irqsave(&d->lock, flags);
 	pressed = d->pressed;
-	total   = d->count;
+	total = d->count;
 	spin_unlock_irqrestore(&d->lock, flags);
 
 	led = gpiod_get_value(d->led);
@@ -153,7 +161,7 @@ static long myboard_ioctl(struct file *filp, unsigned int cmd,
 	case MYBOARD_GET_STATUS:
 		spin_lock_irqsave(&d->lock, flags);
 		st.pressed = d->pressed;
-		st.count   = d->count;
+		st.count = d->count;
 		spin_unlock_irqrestore(&d->lock, flags);
 		st.led = gpiod_get_value(d->led);
 		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
@@ -177,16 +185,14 @@ static long myboard_ioctl(struct file *filp, unsigned int cmd,
 	}
 }
 
-
 static const struct file_operations myboard_fops = {
-	.owner          = THIS_MODULE,
-	.open           = myboard_open,
-	.read           = myboard_read,
-	.write          = myboard_write,
-	.poll           = myboard_poll,
+	.owner = THIS_MODULE,
+	.open = myboard_open,
+	.read = myboard_read,
+	.write = myboard_write,
+	.poll = myboard_poll,
 	.unlocked_ioctl = myboard_ioctl,
 };
-
 
 static void myboard_work_handler(struct work_struct *work)
 {
@@ -194,10 +200,15 @@ static void myboard_work_handler(struct work_struct *work)
 	int pressed, led;
 	unsigned int total;
 	unsigned long flags;
+	u64 delta;
+
+	delta = ktime_get_ns() - d->irq_time;
+	d->work_sum += delta;
+	d->work_cnt++;
 
 	spin_lock_irqsave(&d->lock, flags);
 	pressed = d->pressed;
-	total   = d->count;
+	total = d->count;
 	spin_unlock_irqrestore(&d->lock, flags);
 
 	if (pressed) {
@@ -213,6 +224,13 @@ static void myboard_work_handler(struct work_struct *work)
 	wake_up_interruptible(&d->wq);
 }
 
+static void myboard_tasklet(unsigned long data)
+{
+	struct myboard_dev *d = (struct myboard_dev *)data;
+
+	d->tlet_sum += ktime_get_ns() - d->irq_time;
+	d->tlet_cnt++;
+}
 
 static irqreturn_t myboard_irq(int irq, void *dev_id)
 {
@@ -227,6 +245,8 @@ static irqreturn_t myboard_irq(int irq, void *dev_id)
 	d->pressed = gpiod_get_value(d->key);
 	d->count++;
 	spin_unlock(&d->lock);
+	d->irq_time = ktime_get_ns();	/* 新增：记时刻 */
+	tasklet_schedule(&d->tlet);	/* 新增：软中断路径 */
 
 	schedule_work(&d->work);
 	return IRQ_HANDLED;
@@ -261,6 +281,7 @@ static int myboard_probe(struct platform_device *pdev)
 	atomic_set(&board->event, 0);
 	init_waitqueue_head(&board->wq);
 	INIT_WORK(&board->work, myboard_work_handler);
+	tasklet_init(&board->tlet, myboard_tasklet, (unsigned long)board);	/* 新增 */
 	spin_lock_init(&board->lock);
 
 	ret = devm_request_irq(&pdev->dev, board->irq, myboard_irq,
@@ -311,6 +332,14 @@ err_cdev:
 static int myboard_remove(struct platform_device *pdev)
 {
 	cancel_work_sync(&board->work);
+	tasklet_kill(&board->tlet);	/* 新增 */
+	if (board->tlet_cnt)
+		pr_info
+		    ("avg tasklet %llu ns (%u times), work %llu ns (%u times)\n",
+		     div_u64(board->tlet_sum, board->tlet_cnt), board->tlet_cnt,
+		     board->work_cnt ? div_u64(board->work_sum,
+					       board->work_cnt) : 0,
+		     board->work_cnt);
 	device_destroy(board->cls, board->devid);
 	class_destroy(board->cls);
 	cdev_del(&board->cdev);
@@ -320,19 +349,21 @@ static int myboard_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id myboard_of_match[] = {
-	{ .compatible = "embedfire,myboard" },
+	{.compatible = "embedfire,myboard" },
 	{ }
 };
+
 MODULE_DEVICE_TABLE(of, myboard_of_match);
 
 static struct platform_driver myboard_driver = {
-	.probe  = myboard_probe,
+	.probe = myboard_probe,
 	.remove = myboard_remove,
 	.driver = {
-		.name = DEV_NAME,
-		.of_match_table = myboard_of_match,
-	},
+		   .name = DEV_NAME,
+		   .of_match_table = myboard_of_match,
+		    },
 };
+
 module_platform_driver(myboard_driver);
 
 MODULE_LICENSE("GPL");
