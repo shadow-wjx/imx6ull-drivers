@@ -46,13 +46,9 @@ struct myboard_dev {
 	struct gpio_desc *key;
 
 	int irq;
-	struct work_struct work;
-	struct tasklet_struct tlet;	/* 新增 */
-	u64 irq_time;		/* 新增：中断发生时刻，用于测延迟 */
-	u64 tlet_sum;
-	u64 work_sum;
-	u32 tlet_cnt;
-	u32 work_cnt;
+	struct tasklet_struct tlet;
+	u64 irq_time, tlet_sum, thread_sum;
+	u32 tlet_cnt, thread_cnt;
 	spinlock_t lock;
 	int pressed;
 	unsigned int count;
@@ -194,34 +190,58 @@ static const struct file_operations myboard_fops = {
 	.unlocked_ioctl = myboard_ioctl,
 };
 
-static void myboard_work_handler(struct work_struct *work)
+static ssize_t count_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
 {
-	struct myboard_dev *d = container_of(work, struct myboard_dev, work);
-	int pressed, led;
-	unsigned int total;
+	struct myboard_dev *d = dev_get_drvdata(dev);
+	unsigned int c;
 	unsigned long flags;
-	u64 delta;
-
-	delta = ktime_get_ns() - d->irq_time;
-	d->work_sum += delta;
-	d->work_cnt++;
 
 	spin_lock_irqsave(&d->lock, flags);
-	pressed = d->pressed;
-	total = d->count;
+	c = d->count;
 	spin_unlock_irqrestore(&d->lock, flags);
 
-	if (pressed) {
-		led = gpiod_get_value(d->led);
-		gpiod_set_value(d->led, !led);
-		pr_info("key pressed (total %u) -> led %s\n",
-			total, led ? "off" : "on");
-	} else {
-		pr_info("key released (total %u)\n", total);
-	}
+	return sprintf(buf, "%u\n", c);
+}
+static DEVICE_ATTR_RO(count);
 
-	atomic_set(&d->event, 1);
-	wake_up_interruptible(&d->wq);
+static struct attribute *myboard_attrs[] = {
+	&dev_attr_count.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(myboard);
+
+
+/* 下半部：内核线程上下文，可以睡眠 */
+static irqreturn_t myboard_thread(int irq, void *dev_id)
+{
+    struct myboard_dev *d = dev_id;
+    int pressed, led;
+    unsigned long flags;
+    u64 delta;
+
+    delta = ktime_get_ns() - d->irq_time;
+    d->thread_sum += delta;
+    d->thread_cnt++;
+
+    spin_lock_irqsave(&d->lock, flags);
+    d->pressed = gpiod_get_value(d->key);
+    d->count++;
+    pressed = d->pressed;
+    spin_unlock_irqrestore(&d->lock, flags);
+
+    if (pressed) {
+        led = gpiod_get_value(d->led);
+        gpiod_set_value(d->led, !led);
+        pr_info("key pressed (total %u) -> led %s\n",
+                d->count, led ? "off" : "on");
+    } else {
+        pr_info("key released (total %u)\n", d->count);
+    }
+
+    atomic_set(&d->event, 1);
+    wake_up_interruptible(&d->wq);
+    return IRQ_HANDLED;
 }
 
 static void myboard_tasklet(unsigned long data)
@@ -232,24 +252,19 @@ static void myboard_tasklet(unsigned long data)
 	d->tlet_cnt++;
 }
 
-static irqreturn_t myboard_irq(int irq, void *dev_id)
+/* 上半部：硬中断上下文，只做最轻的事 —— 去抖 + 打时间戳 */
+static irqreturn_t myboard_hardirq(int irq, void *dev_id)
 {
-	struct myboard_dev *d = dev_id;
-	unsigned long now = jiffies;
+    struct myboard_dev *d = dev_id;
+    unsigned long now = jiffies;
 
-	if (time_before(now, d->last_jiffies + msecs_to_jiffies(DEBOUNCE_MS)))
-		return IRQ_HANDLED;
-	d->last_jiffies = now;
+    if (time_before(now, d->last_jiffies + msecs_to_jiffies(DEBOUNCE_MS)))
+        return IRQ_HANDLED;          /* 抖动，吞掉，不唤醒线程 */
 
-	spin_lock(&d->lock);
-	d->pressed = gpiod_get_value(d->key);
-	d->count++;
-	spin_unlock(&d->lock);
-	d->irq_time = ktime_get_ns();	/* 新增：记时刻 */
-	tasklet_schedule(&d->tlet);	/* 新增：软中断路径 */
-
-	schedule_work(&d->work);
-	return IRQ_HANDLED;
+    d->last_jiffies = now;
+    d->irq_time = ktime_get_ns();
+    tasklet_schedule(&d->tlet);      /* 保留，用于对比测量 */
+    return IRQ_WAKE_THREAD;
 }
 
 static int myboard_probe(struct platform_device *pdev)
@@ -280,13 +295,14 @@ static int myboard_probe(struct platform_device *pdev)
 
 	atomic_set(&board->event, 0);
 	init_waitqueue_head(&board->wq);
-	INIT_WORK(&board->work, myboard_work_handler);
 	tasklet_init(&board->tlet, myboard_tasklet, (unsigned long)board);	/* 新增 */
 	spin_lock_init(&board->lock);
 
-	ret = devm_request_irq(&pdev->dev, board->irq, myboard_irq,
-			       IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING,
-			       DEV_NAME, board);
+		ret = devm_request_threaded_irq(&pdev->dev, board->irq,
+					myboard_hardirq, myboard_thread,
+					IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING |
+					IRQF_ONESHOT, DEV_NAME, board);
+
 	if (ret) {
 		dev_err(&pdev->dev, "request_irq %d failed: %d\n",
 			board->irq, ret);
@@ -309,8 +325,9 @@ static int myboard_probe(struct platform_device *pdev)
 		goto err_class;
 	}
 
-	board->dev = device_create(board->cls, &pdev->dev, board->devid,
-				   NULL, DEV_NAME);
+		board->dev = device_create_with_groups(board->cls, &pdev->dev,
+					       board->devid, board,
+					       myboard_groups, DEV_NAME);
 	if (IS_ERR(board->dev)) {
 		ret = PTR_ERR(board->dev);
 		goto err_device;
@@ -331,15 +348,16 @@ err_cdev:
 
 static int myboard_remove(struct platform_device *pdev)
 {
-	cancel_work_sync(&board->work);
-	tasklet_kill(&board->tlet);	/* 新增 */
+	devm_free_irq(&pdev->dev, board->irq, board);
+	tasklet_kill(&board->tlet);
+
 	if (board->tlet_cnt)
-		pr_info
-		    ("avg tasklet %llu ns (%u times), work %llu ns (%u times)\n",
-		     div_u64(board->tlet_sum, board->tlet_cnt), board->tlet_cnt,
-		     board->work_cnt ? div_u64(board->work_sum,
-					       board->work_cnt) : 0,
-		     board->work_cnt);
+		pr_info("avg tasklet %llu ns (%u times), thread %llu ns (%u times)\n",
+			div_u64(board->tlet_sum, board->tlet_cnt), board->tlet_cnt,
+			board->thread_cnt ? div_u64(board->thread_sum,
+						    board->thread_cnt) : 0,
+			board->thread_cnt);
+
 	device_destroy(board->cls, board->devid);
 	class_destroy(board->cls);
 	cdev_del(&board->cdev);
@@ -347,6 +365,7 @@ static int myboard_remove(struct platform_device *pdev)
 	dev_info(&pdev->dev, "removed\n");
 	return 0;
 }
+
 
 static const struct of_device_id myboard_of_match[] = {
 	{.compatible = "embedfire,myboard" },
