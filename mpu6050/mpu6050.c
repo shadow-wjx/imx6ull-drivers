@@ -7,6 +7,8 @@
 #include <linux/uaccess.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
+#include <linux/regmap.h>
+
 
 #define DEV_NAME "mpu6050"
 
@@ -25,7 +27,16 @@ struct mpu_dev {
 	struct class *cls;
 	struct device *dev;
 	struct i2c_client *client;
+	struct regmap *map;  
 };
+
+static const struct regmap_config mpu_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = 0x75,
+	.cache_type = REGCACHE_NONE,
+};
+
 
 static struct mpu_dev *mpu;
 
@@ -43,9 +54,8 @@ static int mpu_read_all(struct mpu_dev *d,
 	u8 raw[14];
 	int ret;
 
-	ret = i2c_smbus_read_i2c_block_data(d->client, REG_ACCEL_XOUT_H,
-					    14, raw);
-	if (ret != 14)
+	ret = regmap_bulk_read(d->map, REG_ACCEL_XOUT_H, raw, 14);
+	if (ret)
 		return -EIO;
 
 	*ax = (s16)((raw[0]  << 8) | raw[1]);
@@ -149,35 +159,44 @@ ATTRIBUTE_GROUPS(mpu);
 static int mpu_probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
 	int ret;
-
+	unsigned int val;
 	mpu = devm_kzalloc(&client->dev, sizeof(*mpu), GFP_KERNEL);
 	if (!mpu)
 		return -ENOMEM;
 	mpu->client = client;
+		mpu->map = devm_regmap_init_i2c(client, &mpu_regmap_config);
+	if (IS_ERR(mpu->map)) {
+		dev_err(&client->dev, "regmap init failed: %ld\n",
+			PTR_ERR(mpu->map));
+		return PTR_ERR(mpu->map);
+	}
 
-	ret = i2c_smbus_read_byte_data(client, REG_WHO_AM_I);
-	if (ret < 0) {
+
+		ret = regmap_read(mpu->map, REG_WHO_AM_I, &val);
+	if (ret) {
 		dev_err(&client->dev, "read WHO_AM_I failed: %d\n", ret);
 		return ret;
 	}
-	dev_info(&client->dev, "WHO_AM_I = 0x%02x\n", ret);
-	if (ret != 0x68)
+	dev_info(&client->dev, "WHO_AM_I = 0x%02x\n", val);
+	if (val != 0x68)
 		dev_warn(&client->dev, "unexpected chip id\n");
 
-		ret = i2c_smbus_write_byte_data(client, REG_PWR_MGMT_1, 0x00);
-	if (ret < 0) {
+
+		ret = regmap_write(mpu->map, REG_PWR_MGMT_1, 0x00);
+	if (ret) {
 		dev_err(&client->dev, "wake up failed: %d\n", ret);
 		return ret;
 	}
 
-	ret = i2c_smbus_write_byte_data(client, REG_PWR_MGMT_2, 0x00);
-	if (ret < 0) {
+	ret = regmap_write(mpu->map, REG_PWR_MGMT_2, 0x00);
+	if (ret) {
 		dev_err(&client->dev, "clear standby failed: %d\n", ret);
 		return ret;
 	}
-	i2c_smbus_write_byte_data(client, REG_ACCEL_CONFIG, 0x00);
-	i2c_smbus_write_byte_data(client, REG_GYRO_CONFIG, 0x00);
+	regmap_write(mpu->map, REG_ACCEL_CONFIG, 0x00);
+	regmap_write(mpu->map, REG_GYRO_CONFIG, 0x00);
 	msleep(50);
+
 
 
 	ret = alloc_chrdev_region(&mpu->devid, 0, 1, DEV_NAME);
@@ -218,8 +237,8 @@ err_cdev:
 
 static int mpu_remove(struct i2c_client *client)
 {
-	i2c_smbus_write_byte_data(client, REG_PWR_MGMT_2, 0x3F);
-	i2c_smbus_write_byte_data(client, REG_PWR_MGMT_1, 0x40);
+	regmap_write(mpu->map, REG_PWR_MGMT_2, 0x3F);
+	regmap_write(mpu->map, REG_PWR_MGMT_1, 0x40);
 	device_destroy(mpu->cls, mpu->devid);
 	class_destroy(mpu->cls);
 	cdev_del(&mpu->cdev);

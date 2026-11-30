@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/atomic.h>
 #include <linux/workqueue.h>
+#include <linux/input.h>
 
 #define DEV_NAME    "myboard"
 #define DEBOUNCE_MS 20
@@ -41,6 +42,7 @@ struct myboard_dev {
 	struct cdev cdev;
 	struct class *cls;
 	struct device *dev;
+	struct input_dev *input;
 
 	struct gpio_desc *led;
 	struct gpio_desc *key;
@@ -239,7 +241,9 @@ static irqreturn_t myboard_thread(int irq, void *dev_id)
         pr_info("key released (total %u)\n", d->count);
     }
 
-    atomic_set(&d->event, 1);
+	input_report_key(d->input, KEY_ENTER, pressed);
+	input_sync(d->input);
+	atomic_set(&d->event, 1);
     wake_up_interruptible(&d->wq);
     return IRQ_HANDLED;
 }
@@ -306,6 +310,22 @@ static int myboard_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(&pdev->dev, "request_irq %d failed: %d\n",
 			board->irq, ret);
+		return ret;
+	}
+
+		board->input = devm_input_allocate_device(&pdev->dev);
+	if (!board->input)
+		return -ENOMEM;
+
+	board->input->name = "myboard keys";
+	board->input->phys = "myboard/input0";
+	board->input->dev.parent = &pdev->dev;
+
+	input_set_capability(board->input, EV_KEY, KEY_ENTER);
+
+	ret = input_register_device(board->input);
+	if (ret) {
+		dev_err(&pdev->dev, "register input failed: %d\n", ret);
 		return ret;
 	}
 
