@@ -24,6 +24,16 @@
 
 #define DEV_NAME    "myboard"
 #define DEBOUNCE_MS 20
+#define LONG_PRESS_MS 1000
+#define DOUBLE_CLICK_MS 300
+
+
+static const unsigned int myboard_keys[] = {
+	KEY_PROG1,   /* 短按 */
+	KEY_PROG2,   /* 长按 */
+	KEY_PROG3,   /* 双击 */
+};
+
 
 #define MYBOARD_MAGIC 'k'
 
@@ -46,6 +56,12 @@ struct myboard_dev {
 
 	struct gpio_desc *led;
 	struct gpio_desc *key;
+	struct delayed_work long_press_work;   /* 新增 */
+	struct delayed_work click_work;        /* 新增：双击窗口 */
+	int long_pressed;                      /* 新增：这次按键是否已判为长按 */
+	int click_pending;                     /* 新增：有一次短按在等第二次 */
+	unsigned int long_press_ms;      /* 新增 */
+	unsigned int double_click_ms;    /* 新增 */
 
 	int irq;
 	struct tasklet_struct tlet;
@@ -205,13 +221,98 @@ static ssize_t count_show(struct device *dev, struct device_attribute *attr,
 
 	return sprintf(buf, "%u\n", c);
 }
+static ssize_t long_press_ms_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%u\n", d->long_press_ms);
+}
+
+static ssize_t long_press_ms_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val < 100 || val > 10000)
+		return -EINVAL;
+
+	d->long_press_ms = val;
+	return count;
+}
+static DEVICE_ATTR_RW(long_press_ms);
+
+static ssize_t double_click_ms_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%u\n", d->double_click_ms);
+}
+
+static ssize_t double_click_ms_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val < 50 || val > 1000)
+		return -EINVAL;
+
+	d->double_click_ms = val;
+	return count;
+}
+static DEVICE_ATTR_RW(double_click_ms);
+
 static DEVICE_ATTR_RO(count);
 
 static struct attribute *myboard_attrs[] = {
 	&dev_attr_count.attr,
+	&dev_attr_long_press_ms.attr,
+	&dev_attr_double_click_ms.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(myboard);
+
+static void myboard_long_press(struct work_struct *work)
+{
+	struct myboard_dev *d = container_of(work, struct myboard_dev,
+					     long_press_work.work);
+
+	d->long_pressed = 1;
+	input_report_key(d->input, KEY_PROG2, 1);
+	input_sync(d->input);
+	pr_info("long press -> KEY_PROG2\n");
+}
+
+static void myboard_click_timeout(struct work_struct *work)
+{
+	struct myboard_dev *d = container_of(work, struct myboard_dev,
+					     click_work.work);
+
+	if (!d->click_pending)
+		return;
+
+	/* 300ms 内没有第二次，确认是单击 */
+	d->click_pending = 0;
+	input_report_key(d->input, KEY_PROG1, 1);
+	input_report_key(d->input, KEY_PROG1, 0);
+	input_sync(d->input);
+	pr_info("single click -> KEY_PROG1\n");
+}
+
+
 
 
 /* 下半部：内核线程上下文，可以睡眠 */
@@ -233,19 +334,50 @@ static irqreturn_t myboard_thread(int irq, void *dev_id)
     spin_unlock_irqrestore(&d->lock, flags);
 
     if (pressed) {
-        led = gpiod_get_value(d->led);
-        gpiod_set_value(d->led, !led);
-        pr_info("key pressed (total %u) -> led %s\n",
-                d->count, led ? "off" : "on");
-    } else {
-        pr_info("key released (total %u)\n", d->count);
-    }
+		/* 按下：启动长按定时器，先不发事件 */
+			schedule_delayed_work(&d->long_press_work,
+				    msecs_to_jiffies(d->long_press_ms));
 
-	input_report_key(d->input, KEY_ENTER, pressed);
-	input_sync(d->input);
+		led = gpiod_get_value(d->led);
+		gpiod_set_value(d->led, !led);
+		pr_info("key pressed (total %u) -> led %s\n",
+			d->count, led ? "off" : "on");
+		} else {
+		cancel_delayed_work_sync(&d->long_press_work);
+
+		if (d->long_pressed) {
+			/* 长按结束 */
+			input_report_key(d->input, KEY_PROG2, 0);
+			d->long_pressed = 0;
+			/* 长按不算点击，把可能挂起的短按结算掉 */
+			if (d->click_pending) {
+				d->click_pending = 0;
+				cancel_delayed_work_sync(&d->click_work);
+				input_report_key(d->input, KEY_PROG1, 1);
+				input_report_key(d->input, KEY_PROG1, 0);
+			}
+		} else if (d->click_pending) {
+			/* 第二次短按，判定双击 */
+			d->click_pending = 0;
+			cancel_delayed_work_sync(&d->click_work);
+			input_report_key(d->input, KEY_PROG3, 1);
+			input_report_key(d->input, KEY_PROG3, 0);
+			pr_info("double click -> KEY_PROG3\n");
+		} else {
+			/* 第一次短按，挂起等第二次 */
+			d->click_pending = 1;
+					schedule_delayed_work(&d->click_work,
+					    msecs_to_jiffies(d->double_click_ms));
+
+		}
+
+		input_sync(d->input);
+		pr_info("key released (total %u)\n", d->count);
+	}
+
 	atomic_set(&d->event, 1);
-    wake_up_interruptible(&d->wq);
-    return IRQ_HANDLED;
+	wake_up_interruptible(&d->wq);
+	return IRQ_HANDLED;
 }
 
 static void myboard_tasklet(unsigned long data)
@@ -273,7 +405,7 @@ static irqreturn_t myboard_hardirq(int irq, void *dev_id)
 
 static int myboard_probe(struct platform_device *pdev)
 {
-	int ret;
+	int ret, i;
 
 	board = devm_kzalloc(&pdev->dev, sizeof(*board), GFP_KERNEL);
 	if (!board)
@@ -300,8 +432,11 @@ static int myboard_probe(struct platform_device *pdev)
 	atomic_set(&board->event, 0);
 	init_waitqueue_head(&board->wq);
 	tasklet_init(&board->tlet, myboard_tasklet, (unsigned long)board);	/* 新增 */
+	INIT_DELAYED_WORK(&board->long_press_work, myboard_long_press);
+	INIT_DELAYED_WORK(&board->click_work, myboard_click_timeout);   /* 新增 */
 	spin_lock_init(&board->lock);
-
+	board->long_press_ms = LONG_PRESS_MS;
+	board->double_click_ms = DOUBLE_CLICK_MS;
 		ret = devm_request_threaded_irq(&pdev->dev, board->irq,
 					myboard_hardirq, myboard_thread,
 					IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING |
@@ -321,7 +456,8 @@ static int myboard_probe(struct platform_device *pdev)
 	board->input->phys = "myboard/input0";
 	board->input->dev.parent = &pdev->dev;
 
-	input_set_capability(board->input, EV_KEY, KEY_ENTER);
+	for (i = 0; i < ARRAY_SIZE(myboard_keys); i++)
+		input_set_capability(board->input, EV_KEY, myboard_keys[i]);
 
 	ret = input_register_device(board->input);
 	if (ret) {
@@ -369,6 +505,8 @@ err_cdev:
 static int myboard_remove(struct platform_device *pdev)
 {
 	devm_free_irq(&pdev->dev, board->irq, board);
+	cancel_delayed_work_sync(&board->long_press_work);
+	cancel_delayed_work_sync(&board->click_work);        /* 新增 */
 	tasklet_kill(&board->tlet);
 
 	if (board->tlet_cnt)
