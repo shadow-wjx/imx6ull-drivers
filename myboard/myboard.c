@@ -3,6 +3,7 @@
 #include <linux/math64.h>
 
 #include <linux/ktime.h>
+#include <linux/hrtimer.h>
 #include <linux/ioctl.h>
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -62,6 +63,13 @@ struct myboard_dev {
 	int click_pending;                     /* 新增：有一次短按在等第二次 */
 	unsigned int long_press_ms;      /* 新增 */
 	unsigned int double_click_ms;    /* 新增 */
+	struct hrtimer pwm_timer;
+	s64 period_ns;
+	s64 duty_ns;
+	s64 step_ns;
+	int pwm_state;
+	unsigned int pwm_tick;
+	unsigned int breathe_on;
 
 	int irq;
 	struct tasklet_struct tlet;
@@ -76,6 +84,8 @@ struct myboard_dev {
 };
 
 static struct myboard_dev *board;
+static void myboard_breathe_start(struct myboard_dev *d);
+static void myboard_breathe_stop(struct myboard_dev *d);
 
 static int myboard_open(struct inode *inode, struct file *filp)
 {
@@ -135,6 +145,9 @@ static ssize_t myboard_write(struct file *filp, const char __user *buf,
 	if (kbuf[count - 1] == '\n')
 		kbuf[count - 1] = '\0';
 
+		if (d->breathe_on)
+		myboard_breathe_stop(d);
+
 	if (!strcmp(kbuf, "on")) {
 		gpiod_set_value(d->led, 1);
 		pr_info("led on\n");
@@ -182,11 +195,14 @@ static long myboard_ioctl(struct file *filp, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 
-	case MYBOARD_SET_LED:
+		case MYBOARD_SET_LED:
 		if (get_user(val, (int __user *)arg))
 			return -EFAULT;
+		if (d->breathe_on)
+			myboard_breathe_stop(d);
 		gpiod_set_value(d->led, !!val);
 		return 0;
+
 
 	case MYBOARD_RESET:
 		spin_lock_irqsave(&d->lock, flags);
@@ -275,12 +291,43 @@ static ssize_t double_click_ms_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(double_click_ms);
 
+static ssize_t breathe_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%u\n", d->breathe_on);
+}
+
+static ssize_t breathe_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct myboard_dev *d = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	if (val && !d->breathe_on)
+		myboard_breathe_start(d);
+	else if (!val && d->breathe_on)
+		myboard_breathe_stop(d);
+
+	return count;
+}
+static DEVICE_ATTR_RW(breathe);
+
+
 static DEVICE_ATTR_RO(count);
 
 static struct attribute *myboard_attrs[] = {
 	&dev_attr_count.attr,
 	&dev_attr_long_press_ms.attr,
 	&dev_attr_double_click_ms.attr,
+	&dev_attr_breathe.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(myboard);
@@ -312,6 +359,68 @@ static void myboard_click_timeout(struct work_struct *work)
 	pr_info("single click -> KEY_PROG1\n");
 }
 
+static enum hrtimer_restart myboard_pwm_timer(struct hrtimer *t)
+{
+	struct myboard_dev *d = container_of(t, struct myboard_dev, pwm_timer);
+	s64 next;
+
+	if (!d->breathe_on)
+		return HRTIMER_NORESTART;
+
+	/* 每 4 个周期（20ms）调整一次亮度 */
+	if (++d->pwm_tick >= 4) {
+		d->pwm_tick = 0;
+		d->duty_ns += d->step_ns;
+		if (d->duty_ns >= d->period_ns) {
+			d->duty_ns = d->period_ns;
+			d->step_ns = -d->step_ns;
+		} else if (d->duty_ns <= 0) {
+			d->duty_ns = 0;
+			d->step_ns = -d->step_ns;
+		}
+	}
+
+	/* 边界：全灭 / 全亮，不做 0 延时切换 */
+	if (d->duty_ns <= 0) {
+		gpiod_set_value(d->led, 0);
+		d->pwm_state = 0;
+		next = d->period_ns;
+	} else if (d->duty_ns >= d->period_ns) {
+		gpiod_set_value(d->led, 1);
+		d->pwm_state = 0;
+		next = d->period_ns;
+	} else if (d->pwm_state) {
+		d->pwm_state = 0;
+		gpiod_set_value(d->led, 0);
+		next = d->period_ns - d->duty_ns;
+	} else {
+		d->pwm_state = 1;
+		gpiod_set_value(d->led, 1);
+		next = d->duty_ns;
+	}
+
+	hrtimer_forward_now(t, ns_to_ktime(next));
+	return HRTIMER_RESTART;
+}
+
+static void myboard_breathe_start(struct myboard_dev *d)
+{
+	d->period_ns = 5000000;          /* 5ms，200Hz */
+	d->duty_ns = 0;
+	d->step_ns = d->period_ns / 100; /* 100 步到满，2 秒一个呼吸 */
+	d->pwm_state = 0;
+	d->pwm_tick = 0;
+	d->breathe_on = 1;
+	hrtimer_start(&d->pwm_timer, ns_to_ktime(d->period_ns),
+		      HRTIMER_MODE_REL);
+}
+
+static void myboard_breathe_stop(struct myboard_dev *d)
+{
+	d->breathe_on = 0;
+	hrtimer_cancel(&d->pwm_timer);
+	gpiod_set_value(d->led, 0);
+}
 
 
 
@@ -429,6 +538,9 @@ static int myboard_probe(struct platform_device *pdev)
 	spin_lock_init(&board->lock);
 	board->long_press_ms = LONG_PRESS_MS;
 	board->double_click_ms = DOUBLE_CLICK_MS;
+	hrtimer_init(&board->pwm_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	board->pwm_timer.function = myboard_pwm_timer;
+
 		ret = devm_request_threaded_irq(&pdev->dev, board->irq,
 					myboard_hardirq, myboard_thread,
 					IRQF_TRIGGER_FALLING | IRQF_TRIGGER_RISING |
@@ -497,6 +609,7 @@ err_cdev:
 static int myboard_remove(struct platform_device *pdev)
 {
 	devm_free_irq(&pdev->dev, board->irq, board);
+	myboard_breathe_stop(board);
 	cancel_delayed_work_sync(&board->long_press_work);
 	cancel_delayed_work_sync(&board->click_work);        /* 新增 */
 	tasklet_kill(&board->tlet);
