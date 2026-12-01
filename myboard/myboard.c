@@ -318,38 +318,32 @@ static void myboard_click_timeout(struct work_struct *work)
 /* 下半部：内核线程上下文，可以睡眠 */
 static irqreturn_t myboard_thread(int irq, void *dev_id)
 {
-    struct myboard_dev *d = dev_id;
-    int pressed, led;
-    unsigned long flags;
-    u64 delta;
+	struct myboard_dev *d = dev_id;
+	int pressed;
+	unsigned long flags;
+	u64 delta;
 
-    delta = ktime_get_ns() - d->irq_time;
-    d->thread_sum += delta;
-    d->thread_cnt++;
+	delta = ktime_get_ns() - d->irq_time;
+	d->thread_sum += delta;
+	d->thread_cnt++;
 
-    spin_lock_irqsave(&d->lock, flags);
-    d->pressed = gpiod_get_value(d->key);
-    d->count++;
-    pressed = d->pressed;
-    spin_unlock_irqrestore(&d->lock, flags);
+	spin_lock_irqsave(&d->lock, flags);
+	d->pressed = gpiod_get_value(d->key);
+	d->count++;
+	pressed = d->pressed;
+	spin_unlock_irqrestore(&d->lock, flags);
 
-    if (pressed) {
-		/* 按下：启动长按定时器，先不发事件 */
-			schedule_delayed_work(&d->long_press_work,
-				    msecs_to_jiffies(d->long_press_ms));
-
-		led = gpiod_get_value(d->led);
-		gpiod_set_value(d->led, !led);
-		pr_info("key pressed (total %u) -> led %s\n",
-			d->count, led ? "off" : "on");
-		} else {
+	if (pressed) {
+		/* 按下：只启动长按定时器，不动 LED */
+		schedule_delayed_work(&d->long_press_work,
+				      msecs_to_jiffies(d->long_press_ms));
+		pr_info("key pressed (total %u)\n", d->count);
+	} else {
 		cancel_delayed_work_sync(&d->long_press_work);
 
 		if (d->long_pressed) {
-			/* 长按结束 */
 			input_report_key(d->input, KEY_PROG2, 0);
 			d->long_pressed = 0;
-			/* 长按不算点击，把可能挂起的短按结算掉 */
 			if (d->click_pending) {
 				d->click_pending = 0;
 				cancel_delayed_work_sync(&d->click_work);
@@ -357,18 +351,15 @@ static irqreturn_t myboard_thread(int irq, void *dev_id)
 				input_report_key(d->input, KEY_PROG1, 0);
 			}
 		} else if (d->click_pending) {
-			/* 第二次短按，判定双击 */
 			d->click_pending = 0;
 			cancel_delayed_work_sync(&d->click_work);
 			input_report_key(d->input, KEY_PROG3, 1);
 			input_report_key(d->input, KEY_PROG3, 0);
 			pr_info("double click -> KEY_PROG3\n");
 		} else {
-			/* 第一次短按，挂起等第二次 */
 			d->click_pending = 1;
-					schedule_delayed_work(&d->click_work,
-					    msecs_to_jiffies(d->double_click_ms));
-
+			schedule_delayed_work(&d->click_work,
+					      msecs_to_jiffies(d->double_click_ms));
 		}
 
 		input_sync(d->input);
@@ -379,6 +370,7 @@ static irqreturn_t myboard_thread(int irq, void *dev_id)
 	wake_up_interruptible(&d->wq);
 	return IRQ_HANDLED;
 }
+
 
 static void myboard_tasklet(unsigned long data)
 {
