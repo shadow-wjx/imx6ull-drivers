@@ -12,3 +12,15 @@ modules.order
 *.bak*
 *.before_*
 *~
+
+# 编译产物
+myboard/evtest_simple
+myboard/ioctltest
+myboard/ledctl
+myboard/polltest
+*.o
+*.ko
+*.mod
+*.mod.c
+Module.symvers
+modules.order
