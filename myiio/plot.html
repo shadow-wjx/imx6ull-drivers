@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<title>MPU6050 realtime</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>body{font-family:sans-serif;margin:20px}</style>
+</head><body>
+<h2>MPU6050 实时曲线</h2>
+<canvas id="c" width="1100" height="480"></canvas>
+<script>
+const chart = new Chart(document.getElementById('c'), {
+  type: 'line',
+  data: {labels: [], datasets: [
+    {label:'X', data:[], borderColor:'#e11d48', borderWidth:1.2, pointRadius:0},
+    {label:'Y', data:[], borderColor:'#16a34a', borderWidth:1.2, pointRadius:0},
+    {label:'Z', data:[], borderColor:'#2563eb', borderWidth:1.2, pointRadius:0}
+  ]},
+  options: {animation:false, responsive:false,
+    scales:{y:{min:-20000,max:20000}}, plugins:{legend:{position:'top'}}}
+});
+setInterval(async () => {
+  try {
+    const d = await (await fetch('/data')).json();
+    chart.data.labels = d.map((_,i)=>i);
+    chart.data.datasets[0].data = d.map(v=>v[0]);
+    chart.data.datasets[1].data = d.map(v=>v[1]);
+    chart.data.datasets[2].data = d.map(v=>v[2]);
+    chart.update('none');
+  } catch(e) {}
+}, 100);
+</script></body></html>

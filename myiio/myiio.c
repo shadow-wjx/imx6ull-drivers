@@ -10,6 +10,8 @@
 #include <linux/iio/buffer.h>
 #include <linux/hrtimer.h>
 #include <linux/iio/trigger.h>
+#include <linux/clk.h>
+
 
 
 
@@ -27,6 +29,8 @@ struct myiio_state {
     s16 calibbias[6];      /* accel 0-2, gyro 3-5 */
     struct hrtimer timer;
 	struct iio_trigger *trig;
+	unsigned int rate;      /* 当前频率 Hz */
+	ktime_t period;         /* 对应周期 */
 };
 
 static const struct regmap_config myiio_regmap_config = {
@@ -151,7 +155,7 @@ static enum hrtimer_restart myiio_timer_fn(struct hrtimer *t)
 	struct myiio_state *st = container_of(t, struct myiio_state, timer);
 
 	iio_trigger_poll(st->trig);
-	hrtimer_forward_now(t, ms_to_ktime(10));   /* 100Hz */
+	hrtimer_forward_now(t, st->period);   /* 100Hz */
 	return HRTIMER_RESTART;
 }
 
@@ -198,12 +202,61 @@ done:
 	return IRQ_HANDLED;
 }
 
+/* ============ rate 属性：运行时可变采样率 ============ */
 
+static ssize_t rate_show(struct device *dev,
+			 struct device_attribute *attr, char *buf)
+{
+	struct iio_dev *indio_dev = dev_to_iio_dev(dev);
+	struct myiio_state *st = iio_priv(indio_dev);
+
+	return sprintf(buf, "%u\n", st->rate);
+}
+
+static ssize_t rate_store(struct device *dev,
+			  struct device_attribute *attr,
+			  const char *buf, size_t len)
+{
+	struct iio_dev *indio_dev = dev_to_iio_dev(dev);
+	struct myiio_state *st = iio_priv(indio_dev);
+	unsigned int rate;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &rate);
+	if (ret)
+		return ret;
+
+	if (rate < 1 || rate > 1000)
+		return -EINVAL;
+
+	hrtimer_cancel(&st->timer);
+	st->rate = rate;
+	st->period = ns_to_ktime(NSEC_PER_SEC / rate);
+	hrtimer_start(&st->timer, st->period, HRTIMER_MODE_REL);
+
+	return len;
+}
+
+
+static DEVICE_ATTR_RW(rate);
+
+static struct attribute *myiio_attributes[] = {
+	&dev_attr_rate.attr,
+	NULL,
+};
+
+static const struct attribute_group myiio_attribute_group = {
+	.attrs = myiio_attributes,
+};
+
+/* ============ rate 属性结束 ============ */
 
 static const struct iio_info myiio_info = {
-	.read_raw = myiio_read_raw,
+	.read_raw  = myiio_read_raw,
 	.write_raw = myiio_write_raw,
+	.attrs     = &myiio_attribute_group,   /* ← 只加这一行 */
 };
+
 
 
 static int myiio_probe(struct i2c_client *client,
@@ -221,6 +274,14 @@ static int myiio_probe(struct i2c_client *client,
 	st = iio_priv(indio_dev);
 
 	st->map = devm_regmap_init_i2c(client, &myiio_regmap_config);
+		struct clk *clk;
+
+	clk = devm_clk_get(&client->dev, NULL);
+	if (IS_ERR(clk))
+		dev_info(&client->dev, "clk_get failed: %ld\n", PTR_ERR(clk));
+	else
+		dev_info(&client->dev, "clk rate = %lu\n", clk_get_rate(clk));
+
 	if (IS_ERR(st->map))
 		return PTR_ERR(st->map);
 
@@ -239,6 +300,8 @@ static int myiio_probe(struct i2c_client *client,
 	indio_dev->channels = myiio_channels;
 	indio_dev->num_channels = ARRAY_SIZE(myiio_channels);
 
+	st->rate = 100;
+    st->period = ns_to_ktime(NSEC_PER_SEC / st->rate);
 	/* 1. hrtimer */
 	hrtimer_init(&st->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	st->timer.function = myiio_timer_fn;
